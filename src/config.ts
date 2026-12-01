@@ -6,6 +6,7 @@ export const BEARER_TOKEN =
 export const API_URL =
   process.env["API_URL"] ?? "https://api.potat.app/execute";
 export const BOT_PREFIX = process.env["BOT_PREFIX"] ?? "#";
+export const USER_AGENT = "PotatFarmer - https://github.com/cqttv/PotatFarmer";
 export const WEB_DASHBOARD_ENABLED =
   process.env["WEB_DASHBOARD_ENABLED"] !== "false";
 export const CONSOLE_STATS_ENABLED =

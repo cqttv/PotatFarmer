@@ -46,6 +46,13 @@ test("sendCommand sends the PotatBotat command and preserves text/error semantic
     text: null,
     isError: false,
   });
+  for (const { init } of requests) {
+    assert.deepEqual(init?.headers, {
+      Authorization: "Bearer test",
+      "Content-Type": "application/json",
+      "User-Agent": "PotatFarmer - https://github.com/cqttv/PotatFarmer",
+    });
+  }
   assert.deepEqual(
     requests.map(({ url, init }) => ({
       url,

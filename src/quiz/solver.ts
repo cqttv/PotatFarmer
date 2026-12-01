@@ -1,4 +1,9 @@
-import { AI_API_KEY, API_PROVIDER, type AIProvider } from "../config.js";
+import {
+  AI_API_KEY,
+  API_PROVIDER,
+  USER_AGENT,
+  type AIProvider,
+} from "../config.js";
 import { formatLogText, log } from "../logger.js";
 
 interface ChatCompletionResponse {
@@ -80,6 +85,7 @@ export async function answerQuizQuestion(
       headers: {
         "Content-Type": "application/json",
         Authorization: `Bearer ${AI_API_KEY}`,
+        "User-Agent": USER_AGENT,
       },
       body: JSON.stringify(requestBody(`${question}${exclusions}`)),
       signal: AbortSignal.timeout(60_000),

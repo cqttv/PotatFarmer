@@ -1,4 +1,4 @@
-import { BEARER_TOKEN, API_URL, BOT_PREFIX } from "../config.js";
+import { API_URL, BEARER_TOKEN, BOT_PREFIX, USER_AGENT } from "../config.js";
 import { formatLogText, log } from "../logger.js";
 import { Actions } from "../plans.js";
 
@@ -35,6 +35,7 @@ export async function sendCommand(command: string): Promise<CommandResult> {
       headers: {
         Authorization: `Bearer ${BEARER_TOKEN}`,
         "Content-Type": "application/json",
+        "User-Agent": USER_AGENT,
       },
       body: JSON.stringify({ text: `${BOT_PREFIX}${command}` }),
       signal: AbortSignal.timeout(10_000),
