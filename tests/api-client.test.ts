@@ -46,6 +46,13 @@ test("sendCommand sends the PotatBotat command and preserves text/error semantic
     text: null,
     isError: false,
   });
+  for (const { init } of requests) {
+    assert.deepEqual(init?.headers, {
+      Authorization: "Bearer test",
+      "Content-Type": "application/json",
+      "User-Agent": "PotatFarmer - https://github.com/cqttv/PotatFarmer",
+    });
+  }
   assert.deepEqual(
     requests.map(({ url, init }) => ({
       url,
@@ -93,5 +100,39 @@ test("sendCommand rejects HTTP and API failures with the API status and messages
       error.status === 429 &&
       error.message === "daily limit; try later" &&
       error.responseText === "daily limit; try later",
+  );
+});
+
+test("sendCommand reports unreadable response bodies with the HTTP status", async (t) => {
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+  });
+  const parseFailure = new SyntaxError("Unexpected token <");
+  globalThis.fetch = (): ReturnType<typeof fetch> =>
+    Promise.resolve({
+      ok: false,
+      status: 502,
+      json: () => Promise.reject(parseFailure),
+    } as Awaited<ReturnType<typeof fetch>>);
+
+  await assert.rejects(
+    sendCommand("p"),
+    (error: unknown) =>
+      error instanceof CommandError &&
+      error.status === 502 &&
+      error.responseText === null &&
+      error.cause === parseFailure &&
+      error.message ===
+        "Unreadable API response (HTTP 502): Unexpected token <",
+  );
+
+  globalThis.fetch = (): ReturnType<typeof fetch> =>
+    mockResponse({ unexpected: "shape" });
+  await assert.rejects(
+    sendCommand("p"),
+    (error: unknown) =>
+      error instanceof CommandError &&
+      error.status === 200 &&
+      /API returned an invalid response/.test(error.message),
   );
 });

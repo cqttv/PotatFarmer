@@ -1,5 +1,7 @@
 import { Rank, type RankValue } from "../plans.js";
 
+import { parseCount } from "./numbers.js";
+
 export interface ParsedPlayerInfo {
   username: string;
   potatoes: number;
@@ -35,12 +37,12 @@ export function parseRankResponse(text: string): Partial<ParsedPlayerInfo> {
   const rankMatch = text.match(/Ranked #([\d,]+)\/([\d,]+)/);
 
   if (username) parsed.username = username;
-  if (potatoes) parsed.potatoes = parseInt(potatoes.replace(/,/g, ""), 10);
-  if (prestige) parsed.prestige = parseInt(prestige, 10);
-  if (harvests) parsed.harvests = parseInt(harvests.replace(/,/g, ""), 10);
-  if (steals) parsed.steals = parseInt(steals.replace(/,/g, ""), 10);
+  if (potatoes) parsed.potatoes = parseCount(potatoes);
+  if (prestige) parsed.prestige = parseCount(prestige);
+  if (harvests) parsed.harvests = parseCount(harvests);
+  if (steals) parsed.steals = parseCount(steals);
   if (stolenFrom) {
-    parsed.stolenFrom = parseInt(stolenFrom.replace(/,/g, ""), 10);
+    parsed.stolenFrom = parseCount(stolenFrom);
   }
   if (farmSize) {
     const trimmed = farmSize.trim();
@@ -49,8 +51,8 @@ export function parseRankResponse(text: string): Partial<ParsedPlayerInfo> {
     if (rank !== undefined) parsed.rank = rank;
   }
   if (rankMatch?.[1] && rankMatch[2]) {
-    parsed.leaderboardRank = parseInt(rankMatch[1].replace(/,/g, ""), 10);
-    parsed.totalPlayers = parseInt(rankMatch[2].replace(/,/g, ""), 10);
+    parsed.leaderboardRank = parseCount(rankMatch[1]);
+    parsed.totalPlayers = parseCount(rankMatch[2]);
   }
   return parsed;
 }

@@ -18,32 +18,49 @@ import { playerInfo } from "./player.js";
 export const sessionTotals: StatsRow = { ...ZERO_STATS };
 export const sessionStart = Date.now();
 
-const TRACKED_COMMANDS: ReadonlySet<string> = new Set([
-  Actions.FARM,
-  Actions.STEAL,
-  Actions.RANKUP,
-  Actions.PRESTIGE,
-]);
 const COOLDOWN_REGEX = /✋⏰|aren'?t ready|not ready/i;
+const RECYCLED_HARVEST_REGEX = /♻⏰/;
+const MAX_STORED_RESPONSE_LENGTH = 500;
 
-export function recordQuizStats(
-  increment: Partial<
-    Pick<
-      StatsRow,
-      | "quizReward"
-      | "quizAttempts"
-      | "quizSuccesses"
-      | "quizFailures"
-      | "quizAnswerAttempts"
-      | "quizIncorrectAnswers"
-      | "quizCacheHits"
-      | "quizApiCalls"
-    >
-  >,
-): void {
+type QuizStats = Pick<
+  StatsRow,
+  | "quizReward"
+  | "quizAttempts"
+  | "quizSuccesses"
+  | "quizFailures"
+  | "quizAnswerAttempts"
+  | "quizIncorrectAnswers"
+  | "quizCacheHits"
+  | "quizApiCalls"
+>;
+
+function recordStats(increment: Partial<StatsRow>): void {
   const stats = { ...ZERO_STATS, ...increment };
   record(stats);
   addToStats(sessionTotals, stats);
+}
+
+export function recordQuizStats(increment: Partial<QuizStats>): void {
+  recordStats(increment);
+}
+
+function commandStats(
+  command: string,
+  delta: number,
+): Partial<StatsRow> | null {
+  const succeeded = delta > 0 ? 1 : 0;
+  switch (command) {
+    case Actions.FARM:
+      return { farm: delta, farmAttempts: 1, farmSuccesses: succeeded };
+    case Actions.STEAL:
+      return { steal: delta, stealAttempts: 1, stealSuccesses: succeeded };
+    case Actions.RANKUP:
+      return { rankups: 1 };
+    case Actions.PRESTIGE:
+      return { prestiges: 1 };
+    default:
+      return null;
+  }
 }
 
 export function recordCommandResult(
@@ -56,7 +73,7 @@ export function recordCommandResult(
     log.debug("Ignoring cooldown response for stats", { command });
     return false;
   }
-  if (command === Actions.FARM && /♻⏰/.test(responseText)) {
+  if (command === Actions.FARM && RECYCLED_HARVEST_REGEX.test(responseText)) {
     log.debug("Ignoring recycled farm response for stats", { command });
     return false;
   }
@@ -76,23 +93,13 @@ export function recordCommandResult(
     category: eventCategory(command),
     delta,
     balanceAfter: playerInfo.potatoes,
-    responseText: responseText.slice(0, 500),
+    responseText: responseText.slice(0, MAX_STORED_RESPONSE_LENGTH),
   });
-  if (!TRACKED_COMMANDS.has(command)) return true;
 
-  const increment: StatsRow = {
-    ...ZERO_STATS,
-    farm: command === Actions.FARM ? delta : 0,
-    farmAttempts: command === Actions.FARM ? 1 : 0,
-    farmSuccesses: command === Actions.FARM && delta > 0 ? 1 : 0,
-    steal: command === Actions.STEAL ? delta : 0,
-    stealAttempts: command === Actions.STEAL ? 1 : 0,
-    stealSuccesses: command === Actions.STEAL && delta > 0 ? 1 : 0,
-    rankups: command === Actions.RANKUP ? 1 : 0,
-    prestiges: command === Actions.PRESTIGE ? 1 : 0,
-  };
-  record(increment);
-  addToStats(sessionTotals, increment);
-  log.debug("Command stats recorded", { command, isError, delta, increment });
+  const increment = commandStats(command, delta);
+  if (increment) {
+    recordStats(increment);
+    log.debug("Command stats recorded", { command, isError, delta, increment });
+  }
   return true;
 }

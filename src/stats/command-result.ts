@@ -1,5 +1,7 @@
 import { Actions } from "../plans.js";
 
+import { parseCount, parseSignedCount } from "./numbers.js";
+
 export interface BalanceChange {
   delta: number;
   balanceAfter: number;
@@ -15,10 +17,9 @@ const RELATIVE_BALANCE_COMMANDS: ReadonlySet<string> = new Set([
 export function parseBalanceChange(text: string): BalanceChange | null {
   const match = text.match(BALANCE_REGEX);
   if (!match?.[1] || !match[2] || !match[3]) return null;
-  const sign = match[1] === "+" ? 1 : -1;
   return {
-    delta: sign * parseInt(match[2].replace(/,/g, ""), 10),
-    balanceAfter: parseInt(match[3].replace(/,/g, ""), 10),
+    delta: parseSignedCount(match[1], match[2]),
+    balanceAfter: parseCount(match[3]),
   };
 }
 
@@ -40,20 +41,8 @@ export function eventCategory(command: string): string {
 export function parseDelta(command: string, responseText: string): number {
   if (!RELATIVE_BALANCE_COMMANDS.has(command)) return 0;
 
-  const bracketMatch = responseText.match(/\[([+-])([\d,]+)/);
-  if (bracketMatch?.[1] && bracketMatch[2]) {
-    return (
-      (bracketMatch[1] === "+" ? 1 : -1) *
-      parseInt(bracketMatch[2].replace(/,/g, ""), 10)
-    );
-  }
-
-  const potatoMatch = responseText.match(/([+-])\s*([\d,]+)\s*🥔/);
-  if (potatoMatch?.[1] && potatoMatch[2]) {
-    return (
-      (potatoMatch[1] === "+" ? 1 : -1) *
-      parseInt(potatoMatch[2].replace(/,/g, ""), 10)
-    );
-  }
-  return 0;
+  const match =
+    responseText.match(/\[([+-])([\d,]+)/) ??
+    responseText.match(/([+-])\s*([\d,]+)\s*🥔/);
+  return match?.[1] && match[2] ? parseSignedCount(match[1], match[2]) : 0;
 }

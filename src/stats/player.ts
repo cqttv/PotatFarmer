@@ -1,3 +1,5 @@
+import { fetchRank } from "../api/client.js";
+import { BOT_PREFIX } from "../config.js";
 import { log } from "../logger.js";
 import { Rank, type RankValue } from "../plans.js";
 
@@ -42,6 +44,11 @@ export function updateFromRank(text: string): void {
   });
 }
 
+export async function refreshRank(): Promise<void> {
+  const text = await fetchRank();
+  if (text) updateFromRank(text);
+}
+
 export function setLastCommand(command: string): void {
-  playerInfo.lastCommand = command;
+  playerInfo.lastCommand = `${BOT_PREFIX}${command}`;
 }

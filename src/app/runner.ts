@@ -8,17 +8,25 @@ import {
 import { log } from "../logger.js";
 import { Actions, progressionReadiness, type Command } from "../plans.js";
 import { runQuizPlan } from "../quiz/runner.js";
+import { sleep } from "../sleep.js";
 import { displayStats } from "../stats/console.js";
-import { playerInfo } from "../stats/player.js";
+import { playerInfo, refreshRank } from "../stats/player.js";
 
 import { CommandQueue, scheduleFollowUps } from "./command-queue.js";
-import {
-  executeCommand,
-  refreshRank,
-  type ExecutedCommand,
-} from "./command-executor.js";
-import { sleep } from "./sleep.js";
+import { executeCommand, type ExecutedCommand } from "./command-executor.js";
 import { buildQueueFromStatus, parseStatus } from "./status.js";
+
+async function runQueuedCommand(command: Command): Promise<ExecutedCommand> {
+  if (command !== Actions.QUIZ) return executeCommand(command);
+
+  const quizResult = await runQuizPlan();
+  log.info("Quiz plan finished", { result: quizResult });
+  return {
+    succeeded: quizResult === "completed",
+    text: null,
+    ...progressionReadiness(playerInfo),
+  };
+}
 
 async function runStatusCycle(): Promise<void> {
   const cycleStartedAt = Date.now();
@@ -38,20 +46,7 @@ async function runStatusCycle(): Promise<void> {
   for (let command: Command | null; (command = queue.takeNext()) !== null; ) {
     await sleep(COMMAND_DELAY);
 
-    let result: ExecutedCommand;
-    if (command === Actions.QUIZ) {
-      const quizResult = await runQuizPlan();
-      const readiness = progressionReadiness(playerInfo);
-      log.info("Quiz plan finished", { result: quizResult });
-      result = {
-        succeeded: quizResult === "completed",
-        text: null,
-        ...readiness,
-      };
-    } else {
-      result = await executeCommand(command);
-    }
-
+    const result = await runQueuedCommand(command);
     scheduleFollowUps(queue, command, result);
 
     if (result.succeeded && command === Actions.PRESTIGE) {

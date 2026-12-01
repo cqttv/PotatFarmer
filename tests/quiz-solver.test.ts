@@ -43,6 +43,7 @@ test("quiz solver sends rejected answers and accepts a numeric-only response", a
   assert.deepEqual(requestedInit.headers, {
     Authorization: "Bearer ",
     "Content-Type": "application/json",
+    "User-Agent": "PotatFarmer - https://github.com/cqttv/PotatFarmer",
   });
   const requestBody = requestedInit.body;
   assert.ok(typeof requestBody === "string");

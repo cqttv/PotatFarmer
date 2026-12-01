@@ -118,31 +118,28 @@ test("plan guards use PotatBotat rank scaling at exact affordability boundaries"
     {
       command: Actions.SHOP_FERTILIZER,
       rank: Rank.Bankrupt,
-      prestige: 0,
       threshold: 30,
     },
     {
       command: Actions.SHOP_GUARD,
       rank: Rank.Greenhouse,
-      prestige: 0,
       threshold: 200,
     },
     {
       command: Actions.SHOP_QUIZ,
       rank: Rank.Industrial,
-      prestige: 0,
       threshold: 750,
     },
   ] as const;
 
-  for (const { command, rank, prestige, threshold } of cases) {
+  for (const { command, rank, threshold } of cases) {
     assert.equal(
-      shouldRun(command, { potatoes: threshold - 1, rank, prestige }),
+      shouldRun(command, { potatoes: threshold - 1, rank }),
       false,
       `${command} should be blocked one potato below ${threshold}`,
     );
     assert.equal(
-      shouldRun(command, { potatoes: threshold, rank, prestige }),
+      shouldRun(command, { potatoes: threshold, rank }),
       true,
       `${command} should run at ${threshold}`,
     );
