@@ -38,12 +38,21 @@ const RANKUP_COSTS: Partial<Record<RankValue, number>> = {
   [Rank.PotatoPlantation]: 50_000,
 };
 
+const PRESTIGE_BASE_COST = 100_000;
+const PRESTIGE_COST_PER_LEVEL = 20_000;
+
 const SHOP_BASE_COSTS: Partial<Record<Command, number>> = {
   [Actions.SHOP_CDR]: 30,
   [Actions.SHOP_GUARD]: 100,
   [Actions.SHOP_FERTILIZER]: 30,
   [Actions.SHOP_QUIZ]: 125,
 };
+
+export interface PlayerProgress {
+  potatoes: number;
+  rank: RankValue;
+  prestige: number;
+}
 
 export interface ProgressionReadiness {
   rankupReady: boolean;
@@ -54,28 +63,20 @@ export function progressionReadiness({
   potatoes,
   rank,
   prestige,
-}: {
-  potatoes: number;
-  rank: RankValue;
-  prestige: number;
-}): ProgressionReadiness {
+}: PlayerProgress): ProgressionReadiness {
   const rankupCost = RANKUP_COSTS[rank]; // eslint-disable-line security/detect-object-injection
+  const prestigeCost = PRESTIGE_BASE_COST + PRESTIGE_COST_PER_LEVEL * prestige;
   return {
     rankupReady: rankupCost !== undefined && potatoes >= rankupCost,
-    prestigeReady:
-      rank === Rank.Industrial && potatoes >= 100_000 + 20_000 * prestige,
+    prestigeReady: rank === Rank.Industrial && potatoes >= prestigeCost,
   };
 }
 
 export function shouldRun(
   command: Command,
-  { potatoes, rank }: { potatoes: number; rank: RankValue; prestige: number },
+  { potatoes, rank }: Pick<PlayerProgress, "potatoes" | "rank">,
 ): boolean {
   const shopBaseCost = SHOP_BASE_COSTS[command]; // eslint-disable-line security/detect-object-injection
-  if (shopBaseCost !== undefined) {
-    const shopCost = shopBaseCost * Math.max(1, rank);
-    return potatoes >= shopCost;
-  }
-
-  return true;
+  if (shopBaseCost === undefined) return true;
+  return potatoes >= shopBaseCost * Math.max(1, rank);
 }

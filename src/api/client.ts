@@ -1,8 +1,13 @@
 import { API_URL, BEARER_TOKEN, BOT_PREFIX, USER_AGENT } from "../config.js";
+import { errorMessage } from "../errors.js";
 import { formatLogText, log } from "../logger.js";
 import { Actions } from "../plans.js";
 
-import { parseApiResponse } from "./response.js";
+import { parseApiResponse, type ApiResponse } from "./response.js";
+
+const REQUEST_TIMEOUT_MS = 10_000;
+
+type FetchResponse = Awaited<ReturnType<typeof fetch>>;
 
 export interface CommandResult {
   text: string | null;
@@ -25,21 +30,33 @@ export class CommandError extends Error {
   }
 }
 
+function postCommand(command: string): Promise<FetchResponse> {
+  return fetch(API_URL, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${BEARER_TOKEN}`,
+      "Content-Type": "application/json",
+      "User-Agent": USER_AGENT,
+    },
+    body: JSON.stringify({ text: `${BOT_PREFIX}${command}` }),
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+  });
+}
+
+function toCommandResult({ data }: ApiResponse): CommandResult {
+  const [first] = Array.isArray(data) ? data : [data];
+  if (!first) return { text: null, isError: false };
+  if (first.error !== undefined) return { text: first.error, isError: true };
+  return { text: first.text ?? null, isError: false };
+}
+
 export async function sendCommand(command: string): Promise<CommandResult> {
   const startedAt = Date.now();
   log.debug("Sending command", { command });
-  let response: Awaited<ReturnType<typeof fetch>>;
+
+  let response: FetchResponse;
   try {
-    response = await fetch(API_URL, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${BEARER_TOKEN}`,
-        "Content-Type": "application/json",
-        "User-Agent": USER_AGENT,
-      },
-      body: JSON.stringify({ text: `${BOT_PREFIX}${command}` }),
-      signal: AbortSignal.timeout(10_000),
-    });
+    response = await postCommand(command);
   } catch (err) {
     log.error("Command request failed", err, {
       command,
@@ -67,12 +84,7 @@ export async function sendCommand(command: string): Promise<CommandResult> {
     throw error;
   }
 
-  const [resp] = Array.isArray(data.data) ? data.data : [data.data];
-  const result = !resp
-    ? { text: null, isError: false }
-    : resp.error !== undefined
-      ? { text: resp.error, isError: true }
-      : { text: resp.text ?? null, isError: false };
+  const result = toCommandResult(data);
   log.debug("Command completed", {
     command,
     durationMs: Date.now() - startedAt,
@@ -87,9 +99,7 @@ export async function fetchRank(): Promise<string | null> {
     const { text } = await sendCommand(Actions.RANK);
     return text;
   } catch (err) {
-    log.warn("Unable to refresh rank", {
-      error: err instanceof Error ? err.message : String(err),
-    });
+    log.warn("Unable to refresh rank", { error: errorMessage(err) });
     return null;
   }
 }

@@ -154,7 +154,8 @@ export function displayStats(): void {
   const title = "POTAT FARMER";
   const leftPad = Math.floor((width - title.length) / 2);
   const rightPad = width - leftPad - title.length;
-  const loadingText = "Loading...";
+  const whenLoaded = (value: string): string =>
+    isLoaded ? value : "Loading...";
 
   const lines = [
     `╔${"═".repeat(width)}╗`,
@@ -162,37 +163,25 @@ export function displayStats(): void {
     divider(),
     tableRow(
       "User:",
-      isLoaded ? playerInfo.username : loadingText,
+      whenLoaded(playerInfo.username),
       isLoaded ? ANSI.bold : ANSI.dim,
     ),
     tableRow(
       "Potatoes:",
-      isLoaded ? formatNumber(playerInfo.potatoes) : loadingText,
+      whenLoaded(formatNumber(playerInfo.potatoes)),
       playerInfo.potatoes < 0 ? ANSI.red : ANSI.green,
     ),
-    tableRow(
-      "Prestige:",
-      isLoaded ? formatNumber(playerInfo.prestige) : loadingText,
-    ),
-    tableRow("Farm:", isLoaded ? playerInfo.farmSize : loadingText),
+    tableRow("Prestige:", whenLoaded(formatNumber(playerInfo.prestige))),
+    tableRow("Farm:", whenLoaded(playerInfo.farmSize)),
     tableRow(
       "Rank:",
-      isLoaded
-        ? `#${formatNumber(playerInfo.leaderboardRank)} / ${formatNumber(playerInfo.totalPlayers)}`
-        : loadingText,
+      whenLoaded(
+        `#${formatNumber(playerInfo.leaderboardRank)} / ${formatNumber(playerInfo.totalPlayers)}`,
+      ),
     ),
-    tableRow(
-      "Harvests:",
-      isLoaded ? formatNumber(playerInfo.harvests) : loadingText,
-    ),
-    tableRow(
-      "Steals:",
-      isLoaded ? formatNumber(playerInfo.steals) : loadingText,
-    ),
-    tableRow(
-      "Stolen From:",
-      isLoaded ? formatNumber(playerInfo.stolenFrom) : loadingText,
-    ),
+    tableRow("Harvests:", whenLoaded(formatNumber(playerInfo.harvests))),
+    tableRow("Steals:", whenLoaded(formatNumber(playerInfo.steals))),
+    tableRow("Stolen From:", whenLoaded(formatNumber(playerInfo.stolenFrom))),
     sectionHeader(`Session  ${formatDuration(Date.now() - sessionStart)}`),
     ...buildStatsRows(sessionTotals),
     sectionHeader("Today"),

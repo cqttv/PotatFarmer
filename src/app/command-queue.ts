@@ -1,9 +1,7 @@
-import { Actions, type Command } from "../plans.js";
+import { Actions, type Command, type ProgressionReadiness } from "../plans.js";
 
-export interface CommandOutcome {
+export interface CommandOutcome extends ProgressionReadiness {
   succeeded: boolean;
-  rankupReady: boolean;
-  prestigeReady: boolean;
 }
 
 export class CommandQueue {

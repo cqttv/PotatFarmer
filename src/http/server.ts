@@ -9,95 +9,97 @@ import { sessionStart, sessionTotals } from "../stats/recording.js";
 import { DASHBOARD_HTML } from "./dashboard.js";
 import { parseEventRange } from "./request.js";
 
+interface RouteResponse {
+  status: number;
+  headers: OutgoingHttpHeaders;
+  body: string | Buffer;
+  logFields?: Record<string, unknown>;
+}
+
 const JSON_HEADERS: OutgoingHttpHeaders = {
   "Content-Type": "application/json",
   "Cache-Control": "no-store",
 };
 
-const HTML_BUF = Buffer.from(DASHBOARD_HTML);
-const HTML_HEADERS: OutgoingHttpHeaders = {
-  "Content-Type": "text/html; charset=utf-8",
-  "Cache-Control": "no-store",
-  "Content-Length": HTML_BUF.length,
+const DASHBOARD_BODY = Buffer.from(DASHBOARD_HTML);
+const DASHBOARD_RESPONSE: RouteResponse = {
+  status: 200,
+  headers: {
+    "Content-Type": "text/html; charset=utf-8",
+    "Cache-Control": "no-store",
+    "Content-Length": DASHBOARD_BODY.length,
+  },
+  body: DASHBOARD_BODY,
 };
+
+const EVENT_PATH = /^\/events\/(\d+)$/;
+
+function jsonResponse(
+  status: number,
+  payload: unknown,
+  logFields?: Record<string, unknown>,
+): RouteResponse {
+  return {
+    status,
+    headers: JSON_HEADERS,
+    body: JSON.stringify(payload),
+    ...(logFields ? { logFields } : {}),
+  };
+}
+
+function statsResponse(): RouteResponse {
+  return jsonResponse(200, {
+    player: playerInfo,
+    session: { elapsedMs: Date.now() - sessionStart, ...sessionTotals },
+    today: cache.today,
+    week: cache.week,
+    allTime: cache.totals,
+  });
+}
+
+function eventsResponse(searchParams: URLSearchParams): RouteResponse {
+  const { from, to } = parseEventRange(searchParams);
+  const events = getEvents(from, to);
+  return jsonResponse(200, { events }, { eventCount: events.length });
+}
+
+function eventResponse(id: number): RouteResponse {
+  const event = getEvent(id);
+  return event
+    ? jsonResponse(200, { event })
+    : jsonResponse(404, { error: "event not found" });
+}
+
+export function routeGet(url: URL): RouteResponse | null {
+  if (url.pathname === "/") return DASHBOARD_RESPONSE;
+  if (url.pathname === "/stats") return statsResponse();
+  if (url.pathname === "/events") return eventsResponse(url.searchParams);
+
+  const eventId = url.pathname.match(EVENT_PATH)?.[1];
+  return eventId ? eventResponse(Number(eventId)) : null;
+}
 
 export function startServer(): Server {
   const server = createServer((req, res) => {
     const startedAt = Date.now();
-    const reqUrl = new URL(req.url ?? "/", "http://localhost");
-    const url = reqUrl.pathname;
+    const url = new URL(req.url ?? "/", "http://localhost");
+    const response = req.method === "GET" ? routeGet(url) : null;
+    const request = { method: req.method, path: url.pathname };
 
-    if (req.method === "GET" && url === "/") {
-      res.writeHead(200, HTML_HEADERS);
-      res.end(HTML_BUF);
-      log.debug("HTTP request completed", {
-        method: req.method,
-        path: url,
-        status: 200,
-        durationMs: Date.now() - startedAt,
-      });
+    if (!response) {
+      res.writeHead(404, JSON_HEADERS);
+      res.end('{"error":"not found"}');
+      log.warn("HTTP route not found", { ...request, status: 404 });
       return;
     }
 
-    if (req.method === "GET" && url === "/stats") {
-      const body = JSON.stringify({
-        player: playerInfo,
-        session: { elapsedMs: Date.now() - sessionStart, ...sessionTotals },
-        today: cache.today,
-        week: cache.week,
-        allTime: cache.totals,
-      });
-      res.writeHead(200, JSON_HEADERS);
-      res.end(body);
-      log.debug("HTTP request completed", {
-        method: req.method,
-        path: url,
-        status: 200,
-        durationMs: Date.now() - startedAt,
-      });
-      return;
-    }
-
-    if (req.method === "GET" && url === "/events") {
-      const { from, to } = parseEventRange(reqUrl.searchParams);
-      const events = getEvents(from, to);
-      const body = JSON.stringify({ events });
-      res.writeHead(200, JSON_HEADERS);
-      res.end(body);
-      log.debug("HTTP request completed", {
-        method: req.method,
-        path: url,
-        status: 200,
-        durationMs: Date.now() - startedAt,
-        eventCount: events.length,
-      });
-      return;
-    }
-
-    const eventMatch = url.match(/^\/events\/(\d+)$/);
-    if (req.method === "GET" && eventMatch?.[1]) {
-      const event = getEvent(Number(eventMatch[1]));
-      const status = event ? 200 : 404;
-      const body = JSON.stringify(
-        event ? { event } : { error: "event not found" },
-      );
-      res.writeHead(status, JSON_HEADERS);
-      res.end(body);
-      log.debug("HTTP request completed", {
-        method: req.method,
-        path: url,
-        status,
-        durationMs: Date.now() - startedAt,
-      });
-      return;
-    }
-
-    res.writeHead(404, JSON_HEADERS);
-    res.end('{"error":"not found"}');
-    log.warn("HTTP route not found", {
-      method: req.method,
-      path: url,
-      status: 404,
+    res.writeHead(response.status, response.headers);
+    res.end(response.body);
+    log.debug("HTTP request completed", {
+      ...request,
+      status: response.status,
+      durationMs: Date.now() - startedAt,
+      ...response.logFields,
     });
   });
 

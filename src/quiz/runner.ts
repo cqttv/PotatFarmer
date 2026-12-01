@@ -1,29 +1,30 @@
-import {
-  CommandError,
-  fetchRank,
-  sendCommand,
-  type CommandResult,
-} from "../api/client.js";
-import { BOT_PREFIX, COMMAND_DELAY } from "../config.js";
+import { CommandError, sendCommand } from "../api/client.js";
+import { COMMAND_DELAY } from "../config.js";
 import {
   deleteQuizAnswer,
   getQuizAnswer,
   recordEvent,
   saveQuizAnswer,
 } from "../db/index.js";
+import { errorMessage } from "../errors.js";
 import { formatLogText, log } from "../logger.js";
 import { Actions } from "../plans.js";
-import { playerInfo, setLastCommand, updateFromRank } from "../stats/player.js";
+import { sleep } from "../sleep.js";
+import { playerInfo, refreshRank, setLastCommand } from "../stats/player.js";
 import { recordQuizStats } from "../stats/recording.js";
 
 import { answerQuizQuestion } from "./solver.js";
 
 const QUIZ_TIMEOUT_MS = 5 * 60 * 1000;
 const MAX_ATTEMPTS = 5;
+// #quiz and its #a alias share the same five-second command cooldown.
+const ANSWER_COOLDOWN_MS = Math.max(5_500, COMMAND_DELAY);
+const NO_ANSWER_RETRY_DELAY_MS = 1_000;
 const QUIZ_SUFFIX =
   /\s*\(You have five minutes to answer correctly, time starts now!\)\s*$/i;
 const COOLDOWN =
   /✋⏰|next quiz is not available|quiz is not available|cooldown/i;
+const CORRECT = /that'?s right|congratulations/i;
 const INCORRECT = /incorrect answer/i;
 const TERMINAL_FAILURE = /expired|failed to answer|five attempts/i;
 const NO_RESULT = /didn'?t return any result/i;
@@ -31,8 +32,47 @@ let quizSequence = 0;
 
 export type QuizResult = "completed" | "unavailable" | "failed";
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+export type AnswerVerdict =
+  | "correct"
+  | "incorrect"
+  | "terminal"
+  | "cooldown"
+  | "missing"
+  | "unrecognized";
+
+type AnswerSource = "cache" | "ai";
+
+type SubmissionOutcome =
+  | "correct"
+  | "incorrect"
+  | "cooldown"
+  | "failed"
+  | "unrecognized";
+
+interface Quiz {
+  readonly id: string;
+  readonly startedAt: number;
+  readonly deadline: number;
+  readonly question: string;
+  readonly questionKey: string;
+  readonly cachedAnswer: string | null;
+  readonly balanceBefore: number;
+  readonly rejectedAnswers: string[];
+}
+
+interface Submission {
+  readonly answer: string;
+  readonly source: AnswerSource;
+  readonly attempt: number;
+}
+
+export function classifyAnswerResponse(text: string | null): AnswerVerdict {
+  if (text === null) return "missing";
+  if (CORRECT.test(text)) return "correct";
+  if (INCORRECT.test(text)) return "incorrect";
+  if (TERMINAL_FAILURE.test(text)) return "terminal";
+  if (COOLDOWN.test(text)) return "cooldown";
+  return "unrecognized";
 }
 
 function normalizeQuestion(question: string): string {
@@ -56,9 +96,16 @@ function isCooldown(error: unknown): boolean {
   return error instanceof Error && COOLDOWN.test(error.message);
 }
 
+function isMissingResultError(error: unknown): boolean {
+  return (
+    error instanceof CommandError &&
+    error.status === 404 &&
+    NO_RESULT.test(error.message)
+  );
+}
+
 async function confirmQuizCompleted(quizId: string): Promise<boolean> {
-  // #a and #quiz share a five-second command cooldown.
-  await sleep(Math.max(5_500, COMMAND_DELAY));
+  await sleep(ANSWER_COOLDOWN_MS);
   try {
     const result = await sendCommand(Actions.QUIZ);
     const completed = result.text !== null && COOLDOWN.test(result.text);
@@ -73,21 +120,15 @@ async function confirmQuizCompleted(quizId: string): Promise<boolean> {
     log.info("Quiz completion check returned an error", {
       quizId,
       completed,
-      error: err instanceof Error ? err.message : String(err),
+      error: errorMessage(err),
     });
     return completed;
   }
 }
 
-async function recordSuccess(
-  questionKey: string,
-  answer: string,
-  balanceBefore: number,
-  quizId: string,
-): Promise<void> {
-  const rank = await fetchRank();
-  if (rank) updateFromRank(rank);
-  const reward = Math.max(0, playerInfo.potatoes - balanceBefore);
+async function recordSuccess(quiz: Quiz, answer: string): Promise<void> {
+  await refreshRank();
+  const reward = Math.max(0, playerInfo.potatoes - quiz.balanceBefore);
   recordEvent({
     executedAt: new Date().toISOString(),
     command: `${Actions.ANSWER} ${answer}`,
@@ -96,237 +137,257 @@ async function recordSuccess(
     balanceAfter: playerInfo.potatoes,
     responseText: `Correct quiz answer: ${answer}`,
   });
-  saveQuizAnswer(questionKey, answer);
+  saveQuizAnswer(quiz.questionKey, answer);
   recordQuizStats({ quizSuccesses: 1, quizReward: reward });
   log.info("Quiz completed successfully", {
-    quizId,
+    quizId: quiz.id,
     answer,
     reward,
-    balanceBefore,
+    balanceBefore: quiz.balanceBefore,
     balanceAfter: playerInfo.potatoes,
   });
+}
+
+async function requestQuestion(
+  quizId: string,
+): Promise<{ question: string } | { result: QuizResult }> {
+  let text: string | null;
+  try {
+    ({ text } = await sendCommand(Actions.QUIZ));
+  } catch (err) {
+    if (isCooldown(err)) {
+      log.info("Quiz is on cooldown", { quizId });
+      return { result: "unavailable" };
+    }
+    log.error("Unable to start quiz", err, { quizId });
+    return { result: "failed" };
+  }
+
+  if (text === null || COOLDOWN.test(text)) {
+    log.info("Quiz is unavailable", { quizId, response: formatLogText(text) });
+    return { result: "unavailable" };
+  }
+
+  const question = text.replace(QUIZ_SUFFIX, "").trim();
+  if (question === text.trim()) {
+    log.warn("Unable to parse quiz question", {
+      quizId,
+      response: formatLogText(text, 500),
+    });
+    return { result: "failed" };
+  }
+  return { question };
+}
+
+async function proposeAnswer(
+  quiz: Quiz,
+  source: AnswerSource,
+  answerAttempts: number,
+): Promise<string | null> {
+  let answer: string | null;
+  if (source === "cache") {
+    answer = quiz.cachedAnswer;
+    recordQuizStats({ quizCacheHits: 1 });
+    log.info("Using cached quiz answer", { quizId: quiz.id, answer });
+  } else {
+    recordQuizStats({ quizApiCalls: 1 });
+    log.debug("Requesting answer from AI", {
+      quizId: quiz.id,
+      rejectedAnswers: quiz.rejectedAnswers,
+      answerAttempts,
+    });
+    answer = await answerQuizQuestion(quiz.question, quiz.rejectedAnswers);
+  }
+
+  const alreadyRejected =
+    answer !== null && quiz.rejectedAnswers.includes(answer);
+  if (answer === null || alreadyRejected) {
+    log.warn("No usable quiz answer was produced", {
+      quizId: quiz.id,
+      answer,
+      alreadyRejected,
+      rejectedAnswers: quiz.rejectedAnswers,
+    });
+    return null;
+  }
+  return answer;
+}
+
+async function submitAnswer(
+  quiz: Quiz,
+  { answer, attempt }: Submission,
+): Promise<SubmissionOutcome> {
+  const logFields = { quizId: quiz.id, answer, attempt };
+  const succeed = async (): Promise<SubmissionOutcome> => {
+    await recordSuccess(quiz, answer);
+    return "correct";
+  };
+  const failTerminally = (error: string | null): SubmissionOutcome => {
+    log.warn("Quiz ended with a terminal failure", { ...logFields, error });
+    return "failed";
+  };
+
+  try {
+    const { text, isError } = await sendCommand(`${Actions.ANSWER} ${answer}`);
+    switch (classifyAnswerResponse(text)) {
+      case "correct":
+        return await succeed();
+      case "incorrect":
+        return "incorrect";
+      case "terminal":
+        return failTerminally(text);
+      case "cooldown":
+        return "cooldown";
+      case "missing":
+        // PotatBotat sends a correct-answer message directly to Twitch and
+        // then may return no result to the REST caller. Verify the quiz is
+        // closed before treating that ambiguous response as another attempt.
+        if (await confirmQuizCompleted(quiz.id)) return await succeed();
+        break;
+      case "unrecognized":
+        break;
+    }
+    log.warn("Quiz answer returned an unrecognized response", {
+      ...logFields,
+      response: formatLogText(text, 500),
+      isError,
+    });
+    return "unrecognized";
+  } catch (err) {
+    if (isMissingResultError(err) && (await confirmQuizCompleted(quiz.id))) {
+      return await succeed();
+    }
+    const message = errorMessage(err);
+    if (INCORRECT.test(message)) return "incorrect";
+    if (TERMINAL_FAILURE.test(message)) return failTerminally(message);
+    log.error("Quiz answer submission failed", err, logFields);
+    return "failed";
+  }
+}
+
+function rejectAnswer(
+  quiz: Quiz,
+  { answer, source, attempt }: Submission,
+): void {
+  recordQuizStats({ quizIncorrectAnswers: 1 });
+  quiz.rejectedAnswers.push(answer);
+  if (source === "cache") deleteQuizAnswer(quiz.questionKey, answer);
+  log.warn("Quiz answer was incorrect", {
+    quizId: quiz.id,
+    answer,
+    attempt,
+    source,
+    cacheEntryDeleted: source === "cache",
+    rejectedAnswers: quiz.rejectedAnswers,
+  });
+}
+
+async function answerQuiz(quiz: Quiz): Promise<QuizResult> {
+  let answerAttempts = 0;
+
+  while (answerAttempts < MAX_ATTEMPTS) {
+    if (Date.now() >= quiz.deadline) {
+      log.warn("Quiz deadline reached before selecting an answer", {
+        quizId: quiz.id,
+        answerAttempts,
+        durationMs: Date.now() - quiz.startedAt,
+      });
+      return failQuiz();
+    }
+
+    const source: AnswerSource =
+      answerAttempts === 0 && quiz.cachedAnswer !== null ? "cache" : "ai";
+    const answer = await proposeAnswer(quiz, source, answerAttempts);
+    if (answer === null) {
+      await sleep(NO_ANSWER_RETRY_DELAY_MS);
+      continue;
+    }
+    if (Date.now() >= quiz.deadline) {
+      log.warn("Quiz deadline reached before submitting answer", {
+        quizId: quiz.id,
+        answer,
+        durationMs: Date.now() - quiz.startedAt,
+      });
+      return failQuiz();
+    }
+
+    setLastCommand(`${Actions.ANSWER} ${answer}`);
+    answerAttempts += 1;
+    recordQuizStats({ quizAnswerAttempts: 1 });
+    const submission: Submission = { answer, source, attempt: answerAttempts };
+    log.info("Submitting quiz answer", {
+      quizId: quiz.id,
+      ...submission,
+      remainingMs: quiz.deadline - Date.now(),
+    });
+
+    switch (await submitAnswer(quiz, submission)) {
+      case "correct":
+        return "completed";
+      case "failed":
+        return failQuiz();
+      case "incorrect":
+        rejectAnswer(quiz, submission);
+        await sleep(ANSWER_COOLDOWN_MS);
+        break;
+      case "cooldown":
+        // A command cooldown does not consume one of PotatBotat's five quiz
+        // attempts, so do not let it exhaust the local attempt budget either.
+        answerAttempts -= 1;
+        recordQuizStats({ quizAnswerAttempts: -1 });
+        log.info("Quiz answer command is on cooldown; retrying", {
+          quizId: quiz.id,
+          answer,
+          remainingMs: quiz.deadline - Date.now(),
+        });
+        await sleep(ANSWER_COOLDOWN_MS);
+        break;
+      case "unrecognized":
+        break;
+    }
+  }
+
+  log.warn("Quiz exhausted all answer attempts", {
+    quizId: quiz.id,
+    answerAttempts,
+    rejectedAnswers: quiz.rejectedAnswers,
+    durationMs: Date.now() - quiz.startedAt,
+  });
+  return failQuiz();
 }
 
 export async function runQuizPlan(): Promise<QuizResult> {
   const quizId = `${Date.now().toString(36)}-${++quizSequence}`;
   const startedAt = Date.now();
   log.info("Starting quiz", { quizId });
-  let started: CommandResult;
-  try {
-    started = await sendCommand(Actions.QUIZ);
-  } catch (err) {
-    if (isCooldown(err)) {
-      log.info("Quiz is on cooldown", { quizId });
-      return "unavailable";
-    }
-    log.error("Unable to start quiz", err, { quizId });
-    return "failed";
-  }
 
-  if (started.text === null || COOLDOWN.test(started.text)) {
-    log.info("Quiz is unavailable", {
-      quizId,
-      response: formatLogText(started.text),
-    });
-    return "unavailable";
-  }
+  const started = await requestQuestion(quizId);
+  if ("result" in started) return started.result;
 
-  const question = started.text.replace(QUIZ_SUFFIX, "").trim();
-  if (question === started.text.trim()) {
-    log.warn("Unable to parse quiz question", {
-      quizId,
-      response: formatLogText(started.text, 500),
-    });
-    return "failed";
-  }
-
-  setLastCommand(`${BOT_PREFIX}${Actions.QUIZ}`);
+  setLastCommand(Actions.QUIZ);
   recordQuizStats({ quizAttempts: 1 });
 
-  const deadline = Date.now() + QUIZ_TIMEOUT_MS;
+  const { question } = started;
   const questionKey = normalizeQuestion(question);
-  const cachedAnswer = getQuizAnswer(questionKey);
-  const rejectedAnswers: string[] = [];
-  const balanceBefore = playerInfo.potatoes;
-  let answerAttempts = 0;
+  const quiz: Quiz = {
+    id: quizId,
+    startedAt,
+    deadline: Date.now() + QUIZ_TIMEOUT_MS,
+    question,
+    questionKey,
+    cachedAnswer: getQuizAnswer(questionKey),
+    balanceBefore: playerInfo.potatoes,
+    rejectedAnswers: [],
+  };
   log.info("Quiz question parsed", {
     quizId,
     question: formatLogText(question, 500),
     questionKey,
-    cacheHit: cachedAnswer !== null,
-    balanceBefore,
+    cacheHit: quiz.cachedAnswer !== null,
+    balanceBefore: quiz.balanceBefore,
     timeoutMs: QUIZ_TIMEOUT_MS,
   });
 
-  // #quiz and its #a alias share the same five-second command cooldown.
-  await sleep(Math.max(5_500, COMMAND_DELAY));
-
-  while (answerAttempts < MAX_ATTEMPTS) {
-    if (Date.now() >= deadline) {
-      log.warn("Quiz deadline reached before selecting an answer", {
-        quizId,
-        answerAttempts,
-        durationMs: Date.now() - startedAt,
-      });
-      return failQuiz();
-    }
-
-    const fromCache = answerAttempts === 0 && cachedAnswer !== null;
-    let answer: string | null;
-    if (fromCache) {
-      answer = cachedAnswer;
-      recordQuizStats({ quizCacheHits: 1 });
-      log.info("Using cached quiz answer", { quizId, answer });
-    } else {
-      recordQuizStats({ quizApiCalls: 1 });
-      log.debug("Requesting answer from AI", {
-        quizId,
-        rejectedAnswers,
-        answerAttempts,
-      });
-      answer = await answerQuizQuestion(question, rejectedAnswers);
-    }
-    if (answer === null || rejectedAnswers.includes(answer)) {
-      log.warn("No usable quiz answer was produced", {
-        quizId,
-        answer,
-        alreadyRejected: answer !== null && rejectedAnswers.includes(answer),
-        rejectedAnswers,
-      });
-      await sleep(1_000);
-      continue;
-    }
-    if (Date.now() >= deadline) {
-      log.warn("Quiz deadline reached before submitting answer", {
-        quizId,
-        answer,
-        durationMs: Date.now() - startedAt,
-      });
-      return failQuiz();
-    }
-
-    setLastCommand(`${BOT_PREFIX}${Actions.ANSWER} ${answer}`);
-    answerAttempts += 1;
-    recordQuizStats({ quizAnswerAttempts: 1 });
-    log.info("Submitting quiz answer", {
-      quizId,
-      answer,
-      attempt: answerAttempts,
-      source: fromCache ? "cache" : "ai",
-      remainingMs: deadline - Date.now(),
-    });
-
-    try {
-      const result = await sendCommand(`${Actions.ANSWER} ${answer}`);
-      if (result.text && /that'?s right|congratulations/i.test(result.text)) {
-        await recordSuccess(questionKey, answer, balanceBefore, quizId);
-        return "completed";
-      }
-
-      // PotatBotat sends a correct-answer message directly to Twitch and then
-      // may return no result to the REST caller. Verify the quiz is closed
-      // before treating that ambiguous response as another answer attempt.
-      if (result.text === null && (await confirmQuizCompleted(quizId))) {
-        await recordSuccess(questionKey, answer, balanceBefore, quizId);
-        return "completed";
-      }
-
-      if (result.text && INCORRECT.test(result.text)) {
-        recordQuizStats({ quizIncorrectAnswers: 1 });
-        rejectedAnswers.push(answer);
-        if (fromCache) deleteQuizAnswer(questionKey, answer);
-        log.warn("Quiz answer was incorrect", {
-          quizId,
-          answer,
-          attempt: answerAttempts,
-          source: fromCache ? "cache" : "ai",
-          cacheEntryDeleted: fromCache,
-          rejectedAnswers,
-        });
-        await sleep(Math.max(5_500, COMMAND_DELAY));
-        continue;
-      }
-
-      if (result.text && TERMINAL_FAILURE.test(result.text)) {
-        log.warn("Quiz ended with a terminal failure", {
-          quizId,
-          answer,
-          attempt: answerAttempts,
-          error: result.text,
-        });
-        return failQuiz();
-      }
-
-      if (result.text && COOLDOWN.test(result.text)) {
-        // A command cooldown does not consume one of PotatBotat's five quiz
-        // attempts, so do not let it exhaust the local attempt budget either.
-        answerAttempts -= 1;
-        recordQuizStats({ quizAnswerAttempts: -1 });
-        log.info("Quiz answer command is on cooldown; retrying", {
-          quizId,
-          answer,
-          remainingMs: deadline - Date.now(),
-        });
-        await sleep(Math.max(5_500, COMMAND_DELAY));
-        continue;
-      }
-
-      log.warn("Quiz answer returned an unrecognized response", {
-        quizId,
-        answer,
-        attempt: answerAttempts,
-        response: formatLogText(result.text, 500),
-        isError: result.isError,
-      });
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      if (
-        err instanceof CommandError &&
-        err.status === 404 &&
-        NO_RESULT.test(message) &&
-        (await confirmQuizCompleted(quizId))
-      ) {
-        await recordSuccess(questionKey, answer, balanceBefore, quizId);
-        return "completed";
-      }
-      if (INCORRECT.test(message)) {
-        recordQuizStats({ quizIncorrectAnswers: 1 });
-        rejectedAnswers.push(answer);
-        if (fromCache) deleteQuizAnswer(questionKey, answer);
-        log.warn("Quiz answer was incorrect", {
-          quizId,
-          answer,
-          attempt: answerAttempts,
-          source: fromCache ? "cache" : "ai",
-          cacheEntryDeleted: fromCache,
-          rejectedAnswers,
-        });
-        await sleep(Math.max(5_500, COMMAND_DELAY));
-        continue;
-      }
-      if (TERMINAL_FAILURE.test(message)) {
-        log.warn("Quiz ended with a terminal failure", {
-          quizId,
-          answer,
-          attempt: answerAttempts,
-          error: message,
-        });
-        return failQuiz();
-      }
-      log.error("Quiz answer submission failed", err, {
-        quizId,
-        answer,
-        attempt: answerAttempts,
-      });
-      return failQuiz();
-    }
-  }
-
-  log.warn("Quiz exhausted all answer attempts", {
-    quizId,
-    answerAttempts,
-    rejectedAnswers,
-    durationMs: Date.now() - startedAt,
-  });
-  return failQuiz();
+  await sleep(ANSWER_COOLDOWN_MS);
+  return answerQuiz(quiz);
 }
