@@ -22,8 +22,9 @@ export class CommandError extends Error {
     message: string,
     status: number,
     responseText: string | null = null,
+    options?: ErrorOptions,
   ) {
-    super(message);
+    super(message, options);
     this.name = "CommandError";
     this.status = status;
     this.responseText = responseText;
@@ -43,6 +44,19 @@ function postCommand(command: string): Promise<FetchResponse> {
   });
 }
 
+async function readApiResponse(response: FetchResponse): Promise<ApiResponse> {
+  try {
+    return parseApiResponse(await response.json());
+  } catch (cause) {
+    throw new CommandError(
+      `Unreadable API response (HTTP ${response.status}): ${errorMessage(cause)}`,
+      response.status,
+      null,
+      { cause },
+    );
+  }
+}
+
 function toCommandResult({ data }: ApiResponse): CommandResult {
   const [first] = Array.isArray(data) ? data : [data];
   if (!first) return { text: null, isError: false };
@@ -55,8 +69,10 @@ export async function sendCommand(command: string): Promise<CommandResult> {
   log.debug("Sending command", { command });
 
   let response: FetchResponse;
+  let data: ApiResponse;
   try {
     response = await postCommand(command);
+    data = await readApiResponse(response);
   } catch (err) {
     log.error("Command request failed", err, {
       command,
@@ -65,7 +81,6 @@ export async function sendCommand(command: string): Promise<CommandResult> {
     throw err;
   }
 
-  const data = parseApiResponse(await response.json());
   if (!response.ok || data.statusCode !== 200) {
     const responseText =
       data.errors?.map((error) => error.message).join("; ") ?? null;
